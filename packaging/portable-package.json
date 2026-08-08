@@ -1,0 +1,13 @@
+{
+  "name": "swanmatch-mvp-portable",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "dotenv": "17.2.1",
+    "express": "5.1.0"
+  }
+}
