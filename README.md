@@ -11,7 +11,7 @@
 从 GitHub 获取源码时，可以先执行：
 
 ```powershell
-git clone https://github.com/<your-account>/swanmatch-mvp.git
+git clone https://github.com/cwx127/swanmatch-mvp.git
 Set-Location -LiteralPath ".\swanmatch-mvp"
 ```
 
