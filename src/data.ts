@@ -1,6 +1,7 @@
 import type {
   AppData,
   DemandProfile,
+  Lead,
   Provider,
   SkillEvidence,
   SkillId,
@@ -8,6 +9,59 @@ import type {
 
 export const DEFAULT_DEMAND_TEXT =
   "我家在上海浦东，想找一位住家育儿嫂照顾10个月双胞胎，需要有双胞胎和0到1岁照护经验，会做辅食，最好懂早教，下周到岗，预算9000元以内，家里有一只猫。";
+
+export const DEFAULT_LEAD_ID = "lead-douyin-golden";
+
+export const createDemoLeads = (): Lead[] => {
+  const receivedAt = new Date().toISOString();
+  return [
+    {
+      id: DEFAULT_LEAD_ID,
+      source: "抖音",
+      contactPhone: "13800000527",
+      phoneReachable: true,
+      rawText: "上海浦东想找住家育儿嫂，照顾10个月双胞胎，家里有猫，希望尽快联系。",
+      receivedAt,
+      status: "new",
+    },
+    {
+      id: "lead-natural-a",
+      source: "平台自然流",
+      contactPhone: "13900000816",
+      phoneReachable: true,
+      rawText: DEFAULT_DEMAND_TEXT,
+      receivedAt,
+      status: "new",
+    },
+    {
+      id: "lead-xhs-c",
+      source: "小红书",
+      contactPhone: "13700000349",
+      phoneReachable: true,
+      rawText: "想找一位阿姨，具体怎么收费？",
+      receivedAt,
+      status: "new",
+    },
+    {
+      id: "lead-search-d",
+      source: "搜索投放",
+      contactPhone: "13600000773",
+      phoneReachable: true,
+      rawText: "先了解一下住家保姆，明年再说，暂时不需要联系。",
+      receivedAt,
+      status: "new",
+    },
+    {
+      id: "lead-invalid-e",
+      source: "抖音",
+      contactPhone: "12345",
+      phoneReachable: false,
+      rawText: "急找保姆，请联系。",
+      receivedAt,
+      status: "new",
+    },
+  ];
+};
 
 export const DEFAULT_PROFILE: DemandProfile = {
   city: "上海",
@@ -220,12 +274,16 @@ export const createProviders = () => [...coreProviders(), ...generatedProviders(
 
 export const createDemoData = (): AppData => {
   const now = new Date().toISOString();
+  const leads = createDemoLeads();
   return {
-    version: 2,
+    version: 3,
+    leads,
+    activeLeadId: DEFAULT_LEAD_ID,
     providers: createProviders(),
     activeCase: {
       id: "case-demo-001",
-      rawText: DEFAULT_DEMAND_TEXT,
+      leadId: DEFAULT_LEAD_ID,
+      rawText: leads[0].rawText,
       profile: null,
       parseMode: null,
       status: "draft",
@@ -235,13 +293,14 @@ export const createDemoData = (): AppData => {
       updatedAt: now,
     },
     proposals: [],
+    agentSteps: [],
     events: [
       {
         id: "event-case-created",
         caseId: "case-demo-001",
         type: "case-created",
         title: "演示需求已创建",
-        detail: "等待 AI 澄清家庭需求。当前页面使用模拟数据。",
+        detail: "等待 AI 验真、分层并澄清家庭需求。当前页面使用模拟数据。",
         actor: "系统",
         occurredAt: now,
       },

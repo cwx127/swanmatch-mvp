@@ -7,6 +7,65 @@ export type SkillId =
   | "household-cooking";
 
 export type ServiceMode = "live-in" | "daytime";
+export type LeadGrade = "A" | "B" | "C" | "D" | "E";
+export type LeadRoute = "advance" | "clarify" | "human-review" | "nurture" | "reject";
+export type AiExecutionMode = "feishu-aily" | "ai" | "local";
+export type LeadStatus =
+  | "new"
+  | "qualified"
+  | "needs-clarification"
+  | "human-review"
+  | "nurture"
+  | "rejected"
+  | "converted";
+
+export interface LeadAssessment {
+  grade: LeadGrade;
+  confidence: number;
+  authenticity: number;
+  urgency: number;
+  completeness: number;
+  route: LeadRoute;
+  reasons: string[];
+  missingFields: string[];
+  nextAction: string;
+  policyVersion: string;
+  mode: AiExecutionMode;
+}
+
+export interface Lead {
+  id: string;
+  source: "抖音" | "小红书" | "搜索投放" | "平台自然流" | "转介绍";
+  contactPhone: string;
+  phoneReachable: boolean;
+  rawText: string;
+  supplement?: string;
+  duplicateOf?: string;
+  receivedAt: string;
+  status: LeadStatus;
+  assessment?: LeadAssessment;
+}
+
+export interface AgentStep {
+  id: string;
+  caseId: string;
+  stage: "lead" | "demand" | "supply" | "outreach" | "rematch" | "outcome";
+  owner: "AI" | "规则工具" | "人工";
+  status: "completed" | "waiting" | "blocked";
+  title: string;
+  detail: string;
+  evidence: string[];
+  occurredAt: string;
+}
+
+export type CaseOutcomeStatus = "interview-passed" | "interview-rejected" | "onboarded";
+
+export interface CaseOutcome {
+  status: CaseOutcomeStatus;
+  reason?: string;
+  recordedAt: string;
+}
+
 export type CaseStatus =
   | "draft"
   | "requirements-confirmed"
@@ -65,9 +124,10 @@ export interface DemandProfile {
 
 export interface DemandCase {
   id: string;
+  leadId: string;
   rawText: string;
   profile: DemandProfile | null;
-  parseMode: "ai" | "local" | null;
+  parseMode: AiExecutionMode | null;
   status: CaseStatus;
   appliedRelaxations: string[];
   excludedProviderIds: string[];
@@ -112,6 +172,8 @@ export interface CaseEvent {
   caseId: string;
   type:
     | "case-created"
+    | "lead-assessed"
+    | "lead-clarified"
     | "demand-parsed"
     | "requirements-confirmed"
     | "relaxation-applied"
@@ -121,6 +183,7 @@ export interface CaseEvent {
     | "family-rejected"
     | "family-selected"
     | "rematched"
+    | "outcome-recorded"
     | "demo-reset";
   title: string;
   detail: string;
@@ -170,13 +233,17 @@ export interface ParseResult {
   profile: DemandProfile;
   summary: string;
   clarifyingQuestions: string[];
-  mode: "ai" | "local";
+  mode: AiExecutionMode;
 }
 
 export interface AppData {
   version: number;
+  leads: Lead[];
+  activeLeadId: string;
   providers: Provider[];
   activeCase: DemandCase;
   proposals: Proposal[];
   events: CaseEvent[];
+  agentSteps: AgentStep[];
+  outcome?: CaseOutcome;
 }
