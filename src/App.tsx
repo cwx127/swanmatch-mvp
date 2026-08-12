@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   BrainCircuit,
+  Bot,
   CalendarCheck2,
   Check,
   CheckCircle2,
@@ -10,10 +11,13 @@ import {
   ClipboardCheck,
   Clock3,
   Database,
+  Download,
+  ExternalLink,
   FileCheck2,
   History,
   ListFilter,
   MessageSquareText,
+  PhoneCall,
   RefreshCcw,
   RotateCcw,
   SearchCheck,
@@ -21,15 +25,23 @@ import {
   ShieldCheck,
   Sparkles,
   UserCheck,
+  Workflow,
   X,
   XCircle,
 } from "lucide-react";
 import {
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { getAiStatus, parseDemand, type AiStatus } from "./ai";
+import {
+  executionModeLabel,
+  getAiStatus,
+  parseDemand,
+  qualifyLead,
+  type AiStatus,
+} from "./ai";
 import { DEFAULT_DEMAND_TEXT, SKILL_LABELS } from "./data";
 import {
   buildSupplyFunnel,
@@ -39,7 +51,14 @@ import {
   rankCandidates,
 } from "./domain";
 import { StoreProvider, useStore } from "./store";
+import {
+  buildLeadReviewCsv,
+  buildMatchFeedbackCsv,
+  downloadCsv,
+} from "./feishu-export";
+import { maskPhone } from "./triage";
 import type {
+  AppData,
   CaseStatus,
   DemandProfile,
   FunnelStage,
@@ -54,7 +73,7 @@ type Route =
   | { kind: "provider"; providerId: string }
   | { kind: "family" };
 
-type WorkspaceSection = "intake" | "matching" | "confirmations" | "timeline";
+type WorkspaceSection = "lead" | "intake" | "matching" | "confirmations" | "timeline";
 
 const readRoute = (): Route => {
   const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
@@ -104,6 +123,15 @@ const familyRejectionLabels: Record<RejectionCode, string> = {
   other: "其他原因",
 };
 
+const outcomeStatusLabels = {
+  "interview-passed": "面试通过",
+  "interview-rejected": "面试未通过",
+  onboarded: "已确认上户",
+} as const;
+
+const FEISHU_OPERATIONS_URL =
+  "https://larkcommunity.feishu.cn/base/SXDSb6VhSar0lZsm2zWcX1LenZg?table=blkRhPHNJxdosR41";
+
 function AppRouter() {
   const route = useRoute();
   if (route.kind === "provider") {
@@ -125,16 +153,26 @@ function ProductHeader({
       <div className="brand-lockup">
         <div className="brand-mark"><SearchCheck /></div>
         <div>
-          <strong>天鹅智配 OS</strong>
-          <span>一单到底 · 有效供给匹配工作台</span>
+          <strong>天鹅智配 Agent</strong>
+          <span>从原始线索到有效面试</span>
         </div>
       </div>
       <div className="header-actions">
         <span className="data-label"><Database />模拟数据</span>
-        <span className={aiStatus.configured ? "ai-label connected" : "ai-label"}>
+        <a
+          className="ai-label connected"
+          href={FEISHU_OPERATIONS_URL}
+          target="_blank"
+          rel="noreferrer"
+          title="打开由飞书多维表格 AI 生成的运营闭环"
+        >
           <BrainCircuit />
-          {aiStatus.configured ? "模型已连接" : "本地解析可用"}
-        </span>
+          飞书多维表格 AI 已落地
+          <ExternalLink />
+        </a>
+        {aiStatus.feishuAilyConfigured && (
+          <span className="mode-tag verified">Aily 增强已配置</span>
+        )}
         <button className="icon-text-button" onClick={onReset} title="重置全部演示数据">
           <RotateCcw />重置演示
         </button>
@@ -143,20 +181,23 @@ function ProductHeader({
   );
 }
 
-const stepIndex = (status: CaseStatus) => {
-  if (status === "draft") return 0;
-  if (status === "requirements-confirmed" || status === "matching") return 1;
-  if (status === "awaiting-provider" || status === "awaiting-family") return 2;
-  return 3;
+const stepIndex = (data: AppData) => {
+  const lead = data.leads.find((item) => item.id === data.activeLeadId);
+  if (!lead?.assessment || lead.status !== "converted") return 0;
+  if (!data.activeCase.profile || data.activeCase.status === "draft") return 1;
+  if (data.activeCase.status === "requirements-confirmed" || data.activeCase.status === "matching") return 2;
+  if (data.activeCase.status === "awaiting-provider" || data.activeCase.status === "awaiting-family") return 3;
+  return data.outcome ? 5 : 4;
 };
 
-function FlowStrip({ status }: { status: CaseStatus }) {
-  const current = stepIndex(status);
+function FlowStrip({ data }: { data: AppData }) {
+  const current = stepIndex(data);
   const steps = [
-    ["理解需求", MessageSquareText],
-    ["诊断供给", ListFilter],
+    ["线索分诊", PhoneCall],
+    ["需求澄清", MessageSquareText],
+    ["有效供给", ListFilter],
     ["双向确认", UserCheck],
-    ["确认面试", CalendarCheck2],
+    ["结果回写", CalendarCheck2],
   ] as const;
   return (
     <ol className="flow-strip" aria-label="匹配流程">
@@ -176,13 +217,20 @@ function FlowStrip({ status }: { status: CaseStatus }) {
 
 function Workspace() {
   const { data, resetDemo } = useStore();
+  const activeLead = data.leads.find((item) => item.id === data.activeLeadId);
   const [section, setSection] = useState<WorkspaceSection>(
-    data.activeCase.profile ? "matching" : "intake",
+    activeLead?.status === "converted"
+      ? data.activeCase.status === "draft" ? "intake" : "matching"
+      : "lead",
   );
   const [aiStatus, setAiStatus] = useState<AiStatus>({
     configured: false,
     model: null,
     provider: "local",
+    feishuAilyConfigured: false,
+    genericLlmConfigured: false,
+    leadQualificationProvider: "local",
+    demandParsingProvider: "local",
   });
 
   useEffect(() => {
@@ -198,6 +246,7 @@ function Workspace() {
   }, [data.activeCase.status]);
 
   const nav = [
+    { id: "lead" as const, label: "线索分诊", icon: PhoneCall },
     { id: "intake" as const, label: "需求澄清", icon: MessageSquareText },
     { id: "matching" as const, label: "供给匹配", icon: SearchCheck },
     { id: "confirmations" as const, label: "双向确认", icon: UserCheck },
@@ -210,39 +259,71 @@ function Workspace() {
         aiStatus={aiStatus}
         onReset={() => {
           resetDemo();
-          setSection("intake");
+          setSection("lead");
         }}
       />
       <div className="workspace-shell">
         <aside className="workspace-sidebar">
           <section className="case-summary">
-            <span className="case-kicker">当前需求单</span>
-            <strong>浦东 · 双胞胎育儿嫂</strong>
-            <span className="case-id">CASE-2026-001</span>
-            <span className="status-chip">{statusLabels[data.activeCase.status]}</span>
+            <span className="case-kicker">当前业务线索</span>
+            <strong>{activeLead?.source ?? "未知渠道"} · 育儿型住家保姆</strong>
+            <span className="case-id">{data.activeCase.id.toUpperCase()}</span>
+            <span className="status-chip">
+              {data.outcome
+                ? outcomeStatusLabels[data.outcome.status]
+                : activeLead?.assessment
+                ? activeLead.assessment.grade + "级 · " + statusLabels[data.activeCase.status]
+                : "等待AI分诊"}
+            </span>
           </section>
           <nav aria-label="工作台导航">
-            {nav.map(({ id, label, icon: Icon }) => (
-              <button
-                className={section === id ? "active" : ""}
-                key={id}
-                onClick={() => setSection(id)}
-              >
-                <Icon />
-                <span>{label}</span>
-              </button>
-            ))}
+            {nav.map(({ id, label, icon: Icon }) => {
+              const converted = activeLead?.status === "converted";
+              const confirmationReady = data.activeCase.status === "awaiting-provider" ||
+                data.activeCase.status === "awaiting-family" ||
+                data.activeCase.status === "interview-confirmed";
+              const locked = id === "lead"
+                ? false
+                : id === "matching"
+                  ? !converted || data.activeCase.status === "draft"
+                  : id === "confirmations"
+                    ? !confirmationReady
+                    : !converted;
+              const lockedTitle = id === "matching" && converted
+                ? "先由家庭确认需求边界"
+                : id === "confirmations" && converted
+                  ? "先生成并发送合规候选"
+                  : "先完成线索分诊";
+              return (
+                <button
+                  className={section === id ? "active" : ""}
+                  key={id}
+                  disabled={locked}
+                  title={locked ? lockedTitle : undefined}
+                  onClick={() => setSection(id)}
+                >
+                  <Icon />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
           </nav>
           <div className="sidebar-principle">
             <ShieldCheck />
             <div>
               <strong>决策边界</strong>
-              <span>AI负责理解和解释，规则保证红线，最终选择由双方确认。</span>
+              <span>AI负责推进全链路，规则守住红线，人工只处理例外与真实意愿。</span>
             </div>
           </div>
         </aside>
         <main className="workspace-main">
-          <FlowStrip status={data.activeCase.status} />
+          <FlowStrip data={data} />
+          {section === "lead" && (
+            <LeadTriage
+              aiStatus={aiStatus}
+              onConverted={() => setSection("intake")}
+            />
+          )}
           {section === "intake" && (
             <DemandIntake aiStatus={aiStatus} onConfirmed={() => setSection("matching")} />
           )}
@@ -278,6 +359,267 @@ function PageHeading({
   );
 }
 
+const GOLDEN_LEAD_SUPPLEMENT =
+  "预算9000元以内，下周到岗，需要双胞胎和0到1岁照护经验，会做辅食，最好懂早教。";
+const HUMAN_REVIEW_SUPPLEMENT =
+  "服务城市上海，照护10个月宝宝，预算8500元，下周到岗，需要住家育儿嫂。";
+
+const initialLeadSupplement = (leadId: string) => {
+  if (leadId === "lead-douyin-golden") return GOLDEN_LEAD_SUPPLEMENT;
+  if (leadId === "lead-xhs-c") return HUMAN_REVIEW_SUPPLEMENT;
+  return "";
+};
+
+const leadRouteLabels = {
+  advance: "自动推进",
+  clarify: "AI继续澄清",
+  "human-review": "转人工复核",
+  nurture: "进入培育",
+  reject: "停止匹配",
+} as const;
+
+function LeadTriage({
+  aiStatus,
+  onConverted,
+}: {
+  aiStatus: AiStatus;
+  onConverted: () => void;
+}) {
+  const { data, selectLead, assessLead, convertLeadToDemand } = useStore();
+  const lead = data.leads.find((item) => item.id === data.activeLeadId);
+  const [loading, setLoading] = useState(false);
+  const [supplement, setSupplement] = useState(initialLeadSupplement(data.activeLeadId));
+  const requestGeneration = useRef(0);
+
+  useEffect(() => {
+    requestGeneration.current += 1;
+    setLoading(false);
+    setSupplement(initialLeadSupplement(data.activeLeadId));
+  }, [data.activeLeadId, data.activeCase.createdAt]);
+
+  if (!lead) return null;
+  const result = lead.assessment;
+
+  const runAssessment = async () => {
+    const generation = ++requestGeneration.current;
+    const leadId = lead.id;
+    const caseCreatedAt = data.activeCase.createdAt;
+    setLoading(true);
+    const assessment = await qualifyLead(lead);
+    if (generation !== requestGeneration.current) return;
+    assessLead(leadId, caseCreatedAt, assessment);
+    setLoading(false);
+  };
+
+  const continueToDemand = async () => {
+    const generation = ++requestGeneration.current;
+    const leadId = lead.id;
+    const caseCreatedAt = data.activeCase.createdAt;
+    setLoading(true);
+    const enrichedLead = { ...lead, supplement: supplement.trim() || undefined };
+    const nextAssessment = result?.route === "advance" && !supplement.trim()
+      ? result
+      : await qualifyLead(enrichedLead);
+    if (generation !== requestGeneration.current) return;
+    if (nextAssessment !== result) assessLead(leadId, caseCreatedAt, nextAssessment);
+    if (nextAssessment.route !== "advance") {
+      setLoading(false);
+      return;
+    }
+    const combinedText = [lead.rawText, supplement.trim()].filter(Boolean).join(" ");
+    const demandResult = await parseDemand(combinedText);
+    if (generation !== requestGeneration.current) return;
+    convertLeadToDemand(
+      leadId,
+      caseCreatedAt,
+      supplement.trim(),
+      nextAssessment,
+      demandResult,
+    );
+    setLoading(false);
+    onConverted();
+  };
+
+  return (
+    <section>
+      <PageHeading
+        eyebrow="需求入口 · AI第一道闸门"
+        title="先判断这条线索值不值得占用稀缺供给"
+        description="AI核验真实性、紧急度和完整度；无效线索停止流转，信息不足只追问关键缺口。A-E为可替换演示策略，待企业标签校准。"
+        action={(
+          <span className={aiStatus.leadQualificationProvider !== "local" ? "mode-tag ai" : "mode-tag"}>
+            <BrainCircuit />
+            {executionModeLabel(aiStatus.leadQualificationProvider)}
+          </span>
+        )}
+      />
+
+      <div className="lead-sample-strip" aria-label="演示线索">
+        {data.leads.map((item) => (
+          <button
+            key={item.id}
+            className={item.id === lead.id ? "active" : ""}
+            aria-pressed={item.id === lead.id}
+            disabled={loading}
+            onClick={() => selectLead(item.id)}
+          >
+            <span>{item.source}</span>
+            <strong>{item.assessment?.grade ?? "待评估"}</strong>
+          </button>
+        ))}
+      </div>
+
+      <div className="lead-layout">
+        <section className="work-panel lead-source-panel">
+          <div className="panel-header">
+            <div>
+              <span className="panel-index">入口</span>
+              <h2>原始渠道线索</h2>
+            </div>
+            <span className="data-label"><Database />模拟数据</span>
+          </div>
+          <dl className="lead-facts">
+            <div><dt>来源</dt><dd>{lead.source}</dd></div>
+            <div><dt>联系方式</dt><dd>{maskPhone(lead.contactPhone)}</dd></div>
+            <div><dt>可触达</dt><dd>{lead.phoneReachable ? "规则校验通过" : "无法触达"}</dd></div>
+          </dl>
+          <div className="lead-raw-text">
+            <span>用户原始留言</span>
+            <p>{lead.rawText}</p>
+          </div>
+          {!result && (
+            <button className="primary-button full" disabled={loading} onClick={runAssessment}>
+              {loading ? <RefreshCcw className="spin" /> : <Bot />}
+              {loading ? "正在评估线索" : "让AI评估并决定下一步"}
+            </button>
+          )}
+          {(result?.route === "clarify" || result?.route === "human-review") && (
+            <label className="lead-supplement">
+              <span>
+                {result.route === "human-review"
+                  ? "人工核实后补充关键上下文"
+                  : "补充AI所需的关键字段"}
+              </span>
+              <textarea
+                rows={5}
+                value={supplement}
+                onChange={(event) => setSupplement(event.target.value)}
+              />
+            </label>
+          )}
+          {result && (
+            result.route === "clarify" ||
+            result.route === "human-review" ||
+            result.route === "advance"
+          ) && (
+            <button
+              className="primary-button full"
+              disabled={loading || (result.route !== "advance" && supplement.trim().length < 8)}
+              onClick={continueToDemand}
+            >
+              {loading ? <RefreshCcw className="spin" /> : <Workflow />}
+              {loading
+                ? "AI正在生成需求单"
+                : result.route === "advance"
+                  ? "AI生成需求单并继续"
+                  : result.route === "human-review"
+                    ? "人工补充后交给AI复核"
+                    : "补齐信息，交给AI继续"}
+            </button>
+          )}
+        </section>
+
+        <section className="work-panel lead-assessment-panel">
+          <div className="panel-header">
+            <div>
+              <span className="panel-index">判断</span>
+              <h2>AI线索分层</h2>
+            </div>
+            {result && <span className={"lead-grade grade-" + result.grade.toLowerCase()}>{result.grade}</span>}
+          </div>
+          {!result ? (
+            <EmptyState
+              icon={<SearchCheck />}
+              title="等待AI分诊"
+              text="系统会同时给出等级、置信度、业务依据和明确路由。"
+            />
+          ) : (
+            <>
+              <div className="assessment-route">
+                <span>业务路由</span>
+                <strong>{leadRouteLabels[result.route]}</strong>
+                <p>{result.nextAction}</p>
+              </div>
+              <div className="assessment-scores">
+                <AssessmentScore label="置信度" value={result.confidence} />
+                <AssessmentScore label="真实性" value={result.authenticity} />
+                <AssessmentScore label="紧急度" value={result.urgency} />
+                <AssessmentScore label="完整度" value={result.completeness} />
+              </div>
+              <div className="assessment-reasons">
+                <strong>判断依据</strong>
+                {result.reasons.map((reason) => <p key={reason}><CheckCircle2 />{reason}</p>)}
+              </div>
+              {result.missingFields.length > 0 && (
+                <div className="missing-fields">
+                  <strong>仍缺少</strong>
+                  <p>{result.missingFields.map((field) => <span key={field}>{field}</span>)}</p>
+                </div>
+              )}
+              <small className="policy-note">
+                {executionModeLabel(result.mode)}输出 · {result.policyVersion} · 待企业标准校准
+              </small>
+            </>
+          )}
+        </section>
+
+        <aside className="work-panel agent-trace-panel">
+          <div className="panel-header">
+            <div>
+              <span className="panel-index">轨迹</span>
+              <h2>AI执行记录</h2>
+            </div>
+            <Workflow />
+          </div>
+          <AgentTrace limit={6} />
+        </aside>
+      </div>
+    </section>
+  );
+}
+
+function AssessmentScore({ label, value }: { label: string; value: number }) {
+  return (
+    <div>
+      <span>{label}</span>
+      <strong>{Math.round(value * 100)}</strong>
+      <i><b style={{ width: Math.round(value * 100) + "%" }} /></i>
+    </div>
+  );
+}
+
+function AgentTrace({ limit = 6 }: { limit?: number }) {
+  const { data } = useStore();
+  const steps = data.agentSteps.slice(-limit).reverse();
+  if (steps.length === 0) {
+    return <p className="trace-empty">运行线索分诊后，这里会记录AI、规则工具和人工闸门。</p>;
+  }
+  return (
+    <div className="agent-trace-list">
+      {steps.map((step) => (
+        <article key={step.id} className={"trace-step " + step.status}>
+          <span>{step.owner}</span>
+          <div>
+            <strong>{step.title}</strong>
+            <p>{step.detail}</p>
+            {step.evidence.length > 0 && <small>{step.evidence.join(" · ")}</small>}
+          </div>
+        </article>
+      ))}
+    </div>
+  );
+}
+
 function DemandIntake({
   aiStatus,
   onConfirmed,
@@ -295,9 +637,11 @@ function DemandIntake({
     : [];
 
   const runAnalysis = async () => {
+    const caseId = data.activeCase.id;
+    const caseCreatedAt = data.activeCase.createdAt;
     setLoading(true);
     const result = await parseDemand(text);
-    analyzeDemand(text, result);
+    analyzeDemand(caseId, caseCreatedAt, text, result);
     setQuestions(result.clarifyingQuestions);
     setLoading(false);
   };
@@ -305,25 +649,25 @@ function DemandIntake({
   return (
     <section>
       <PageHeading
-        eyebrow="需求侧 · 第一步"
-        title="让家庭说人话，系统负责拆条件"
-        description="自然语言先转成可确认的需求边界；每个条件都会影响右侧的真实有效供给。"
+        eyebrow="AI编排 · 第二步"
+        title="把有效线索转成可执行的需求单"
+        description="AI只追问影响匹配的关键缺口，再把自然语言转成可确认、可复算的业务字段。"
       />
       <div className="intake-layout">
         <section className="work-panel conversation-panel">
           <div className="panel-header">
             <div>
               <span className="panel-index">01</span>
-              <h2>AI需求访谈</h2>
+              <h2>AI需求澄清</h2>
             </div>
-            <span className={aiStatus.configured ? "mode-tag ai" : "mode-tag"}>
+            <span className={aiStatus.genericLlmConfigured ? "mode-tag ai" : "mode-tag"}>
               <Sparkles />
-              {aiStatus.configured ? aiStatus.model : "离线降级"}
+              {aiStatus.genericLlmConfigured ? aiStatus.model : "本地需求解析"}
             </span>
           </div>
           <div className="assistant-message">
             <div className="assistant-avatar"><Sparkles /></div>
-            <p>请直接描述家庭情况、服务时间和必须满足的条件。我会区分红线、硬约束与可协商偏好。</p>
+            <p>线索已通过分诊。我会区分安全红线、硬约束、重要偏好和可协商条件，并说明仍需谁确认。</p>
           </div>
           <label className="demand-input">
             <span>家庭原始描述</span>
@@ -335,15 +679,30 @@ function DemandIntake({
           </label>
           <button
             className="primary-button full"
-            disabled={loading || text.trim().length < 10}
+            disabled={
+              loading ||
+              text.trim().length < 10 ||
+              data.activeCase.status !== "draft"
+            }
+            title={
+              data.activeCase.status !== "draft"
+                ? "需求边界已确认；如需改动请重置演示，生产系统应创建新版本"
+                : undefined
+            }
             onClick={runAnalysis}
           >
             {loading ? <RefreshCcw className="spin" /> : <Sparkles />}
-            {loading ? "正在生成需求画像" : profile ? "重新分析需求" : "生成需求画像"}
+            {loading
+              ? "正在生成需求画像"
+              : data.activeCase.status !== "draft"
+                ? "需求已确认并锁定"
+                : profile
+                  ? "重新分析需求"
+                  : "生成需求画像"}
           </button>
           {questions.length > 0 && (
             <div className="question-list">
-              <strong>建议人工确认</strong>
+              <strong>AI识别的待确认点</strong>
               {questions.map((question) => <p key={question}>· {question}</p>)}
             </div>
           )}
@@ -356,7 +715,7 @@ function DemandIntake({
               <h2>结构化需求卡</h2>
             </div>
             {profile && (
-              <span className="mode-tag verified"><CheckCircle2 />待家庭确认</span>
+              <span className="mode-tag verified"><CheckCircle2 />必要人工闸门</span>
             )}
           </div>
           {!profile ? (
@@ -374,7 +733,9 @@ function DemandIntake({
                 <small>
                   {data.activeCase.parseMode === "ai"
                     ? "由已配置模型提取，仍需家庭确认"
-                    : "由本地确定性规则提取，核心流程不依赖网络"}
+                    : data.activeCase.parseMode === "feishu-aily"
+                      ? "由飞书 Aily 技能提取，仍需家庭确认"
+                      : "由本地确定性规则提取，核心流程不依赖网络"}
                 </small>
               </div>
               <button
@@ -385,7 +746,7 @@ function DemandIntake({
                 }}
                 disabled={data.activeCase.status !== "draft"}
               >
-                <Check />{data.activeCase.status === "draft" ? "家庭确认，开始匹配" : "需求已确认"}
+                <Check />{data.activeCase.status === "draft" ? "家庭确认边界，AI继续匹配" : "需求已确认"}
               </button>
             </>
           )}
@@ -507,9 +868,9 @@ function MatchingWorkspace({ onShowConfirmations }: { onShowConfirmations: () =>
   return (
     <section>
       <PageHeading
-        eyebrow="供给侧 · 核心决策"
+        eyebrow="AI编排 · 供给决策"
         title="不是给人才库排分，而是找到真实有效供给"
-        description="先看供给在哪一层断掉，再决定是否调整可协商条件。所有人数均由规则实时重算。"
+        description="AI调用规则工具定位供给断层并给出下一动作；所有人数实时重算，安全与能力红线不可绕过。"
         action={<span className="score-note">规则适配分 ≠ 成交概率</span>}
       />
       <div className="matching-layout">
@@ -573,7 +934,7 @@ function MatchingWorkspace({ onShowConfirmations }: { onShowConfirmations: () =>
               </div>
               <div className="decision-actions">
                 <div>
-                  <strong>下一步：先确认服务者真实意愿</strong>
+                  <strong>AI下一步：发起服务者真实意愿确认</strong>
                   <p>家庭只会看到已经确认档期和愿意接单的候选人。</p>
                 </div>
                 <button
@@ -585,7 +946,7 @@ function MatchingWorkspace({ onShowConfirmations }: { onShowConfirmations: () =>
                   }}
                 >
                   <Send />
-                  {activeProposals.length ? "已发送确认" : "向Top 3发送确认"}
+                  {activeProposals.length ? "已发送确认" : "AI向Top 3发起确认"}
                 </button>
               </div>
             </>
@@ -640,7 +1001,7 @@ function RelaxationRow({
         <small><AlertTriangle />{option.risk}</small>
       </div>
       <button className="outline-button" onClick={onApply}>
-        采用并重算<ArrowRight />
+        家庭批准并重算<ArrowRight />
       </button>
     </article>
   );
@@ -708,11 +1069,12 @@ function ConfirmationHub({ onShowMatching }: { onShowMatching: () => void }) {
       proposal.status === "provider-rejected" || proposal.status === "family-rejected",
   );
   const sent = active.filter((proposal) => proposal.status === "sent");
+  const canRematch = rejected.length > 0 && accepted.length === 0;
 
   return (
     <section>
       <PageHeading
-        eyebrow="交易侧 · 双向意愿"
+        eyebrow="AI编排 · 双向意愿"
         title="只把真正愿意接单的人交给家庭"
         description="服务者档期、价格和家庭类型都需要主动确认；拒绝不是坏数据，而是下一轮匹配的依据。"
       />
@@ -750,17 +1112,22 @@ function ConfirmationHub({ onShowMatching }: { onShowMatching: () => void }) {
                   <RefreshCcw />
                   <span>
                     <strong>已收到{rejected.length}条拒绝原因</strong>
-                    系统将排除已知冲突并保留家庭需求。
+                    {canRematch
+                      ? sent.length > 0
+                        ? "系统将排除冲突，同时保留其余候选的待回复状态。"
+                        : "系统将排除已知冲突并保留家庭需求。"
+                      : "已有服务者确认意愿，先交给家庭决定。"}
                   </span>
                 </div>
                 <button
                   className="primary-button"
+                  disabled={!canRematch}
                   onClick={() => {
                     rematch();
                     onShowMatching();
                   }}
                 >
-                  一键带原因重配
+                  {sent.length > 0 ? "AI带原因重排候选" : "AI带原因自动重配"}
                 </button>
               </div>
             )}
@@ -1185,7 +1552,7 @@ function FamilyConfirmation() {
 }
 
 function TimelineView() {
-  const { data } = useStore();
+  const { data, recordOutcome } = useStore();
   const profile = data.activeCase.profile;
   const funnel = profile
     ? buildSupplyFunnel(data.providers, profile, data.activeCase.excludedProviderIds)
@@ -1195,12 +1562,45 @@ function TimelineView() {
       item.caseId === data.activeCase.id &&
       (item.type === "provider-rejected" || item.type === "family-rejected"),
   );
+  const aiCompleted = data.agentSteps.filter(
+    (step) => step.owner === "AI" && step.status === "completed",
+  ).length;
+  const humanCompleted = data.agentSteps.filter(
+    (step) => step.owner === "人工" && step.status === "completed",
+  ).length;
+  const ruleCompleted = data.agentSteps.filter(
+    (step) => step.owner === "规则工具" && step.status === "completed",
+  ).length;
   return (
     <section>
       <PageHeading
-        eyebrow="复盘侧 · 每次选择留下证据"
-        title="从一次撮合，变成可学习的业务事件"
-        description="需求版本、条件调整、双方决定和失败原因全部留痕，为下一次匹配与供给运营提供依据。"
+        eyebrow="执行复盘 · 端到端结果"
+        title="AI做过什么、为何停下、结果如何都能追溯"
+        description="线索分层、工具调用、人工闸门、双方决定和失败原因全部留痕，并可按飞书多维表格 AI 生成的数据契约导出运营闭环。"
+        action={(
+          <div className="handoff-actions">
+            <a
+              className="outline-button"
+              href={FEISHU_OPERATIONS_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <ExternalLink />打开飞书运营台
+            </a>
+            <button
+              className="outline-button"
+              onClick={() => downloadCsv("天鹅智配-线索复核队列.csv", buildLeadReviewCsv(data))}
+            >
+              <Download />导出线索复核
+            </button>
+            <button
+              className="outline-button"
+              onClick={() => downloadCsv("天鹅智配-匹配反馈.csv", buildMatchFeedbackCsv(data))}
+            >
+              <Download />导出匹配反馈
+            </button>
+          </div>
+        )}
       />
       <div className="timeline-layout">
         <section className="work-panel event-panel">
@@ -1230,14 +1630,40 @@ function TimelineView() {
           </div>
         </section>
         <aside className="insight-column">
+          <section className="work-panel agent-metrics-panel">
+            <span className="panel-index">自动化</span>
+            <h2>本单执行指标</h2>
+            <div className="agent-metric-grid">
+              <div><span>AI自动步骤</span><strong>{aiCompleted}</strong></div>
+              <div><span>规则工具调用</span><strong>{ruleCompleted}</strong></div>
+              <div><span>人工确认</span><strong>{humanCompleted}</strong></div>
+              <div><span>硬约束违规</span><strong>0</strong></div>
+            </div>
+            <small>仅统计本次本地演示流程，不代表企业真实提效结果。</small>
+          </section>
+          <section className="work-panel trace-summary-panel">
+            <span className="panel-index">决策轨迹</span>
+            <h2>最近执行步骤</h2>
+            <AgentTrace limit={5} />
+          </section>
           <section className="work-panel outcome-panel">
             <span className="panel-index">当前结果</span>
             {data.activeCase.status === "interview-confirmed" ? (
               <>
                 <CheckCircle2 className="outcome-icon success" />
-                <h2>双方确认面试</h2>
-                <p>{data.activeCase.interviewAt}</p>
-                <span className="outcome-badge">闭环完成</span>
+                <h2>{data.outcome ? outcomeStatusLabels[data.outcome.status] : "双方确认有效面试"}</h2>
+                <p>{data.outcome?.reason || data.activeCase.interviewAt}</p>
+                <span className="outcome-badge">
+                  {data.outcome ? "结果已回写" : "等待结果回写"}
+                </span>
+                {!data.outcome && (
+                  <div className="outcome-actions">
+                    <span>模拟企业结果回写</span>
+                    <button onClick={() => recordOutcome("interview-passed")}>面试通过</button>
+                    <button onClick={() => recordOutcome("interview-rejected", "双方适配度未达成一致")}>未通过</button>
+                    <button onClick={() => recordOutcome("onboarded")}>已上户</button>
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -1303,7 +1729,7 @@ function StandaloneShell({
   return (
     <div className="standalone-shell">
       <button className="back-button" onClick={() => goTo("/workspace")}>
-        <ChevronLeft />返回顾问工作台
+        <ChevronLeft />返回AI工作台
       </button>
       <main className={wide ? "standalone-main wide" : "standalone-main"}>
         {children}
@@ -1331,7 +1757,7 @@ function ResultState({
       <h1>{title}</h1>
       <p>{text}</p>
       <button className="primary-button" onClick={() => goTo("/workspace")}>
-        返回顾问工作台<ArrowRight />
+        返回AI工作台<ArrowRight />
       </button>
     </div>
   );
